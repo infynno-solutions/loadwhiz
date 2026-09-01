@@ -46,10 +46,10 @@
     "zod": "catalog:"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.2.0",
+    "@biomejs/biome": "^2.5.11",
     "@loadwhiz/config": "workspace:*",
-    "lefthook": "^2.0.13",
-    "turbo": "^2.8.12",
+    "lefthook": "^2.1.12",
+    "turbo": "^2.10.12",
     "typescript": "catalog:"
   },
   "packageManager": "bun@1.3.10"
