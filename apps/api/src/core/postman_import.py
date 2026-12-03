@@ -16,6 +16,9 @@ _POSTMAN_COLLECTION_SCHEMA = re.compile(
 
 _SUPPORTED_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})
 
+_POSTMAN_VARIABLE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
+_LEADING_POSTMAN_VARIABLE = re.compile(r"^\{\{[^{}]+\}\}")
+
 
 def is_postman_collection(document: dict[str, Any]) -> bool:
     info = document.get("info")
@@ -81,7 +84,8 @@ def postman_collection_to_openapi(collection: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(items, list):
         raise OpenApiImportError("Postman collection is missing an item list")
 
-    _walk_postman_items(items, paths, server_urls)
+    variables = _collection_variables(collection)
+    _walk_postman_items(items, paths, server_urls, variables)
 
     if not paths:
         raise OpenApiImportError(
@@ -107,22 +111,50 @@ def postman_collection_to_openapi(collection: dict[str, Any]) -> dict[str, Any]:
     return doc
 
 
+def _collection_variables(collection: dict[str, Any]) -> dict[str, str]:
+    variables: dict[str, str] = {}
+    for variable in collection.get("variable") or []:
+        if not isinstance(variable, dict) or variable.get("disabled"):
+            continue
+        key = variable.get("key")
+        value = variable.get("value")
+        if key and value is not None:
+            variables[str(key)] = str(value)
+    return variables
+
+
+def _substitute_postman_variables(text: str, variables: dict[str, str]) -> str:
+    """Replace ``{{name}}`` with collection variable values; unknown names are kept."""
+    if not variables:
+        return text
+    # A few passes so values that reference other variables (``https://{{host}}``) resolve.
+    for _ in range(5):
+        replaced = _POSTMAN_VARIABLE.sub(
+            lambda m: variables.get(m.group(1), m.group(0)), text
+        )
+        if replaced == text:
+            break
+        text = replaced
+    return text
+
+
 def _walk_postman_items(
     items: list[Any],
     paths: dict[str, Any],
     server_urls: set[str],
+    variables: dict[str, str],
 ) -> None:
     for entry in items:
         if not isinstance(entry, dict):
             continue
         nested = entry.get("item")
         if isinstance(nested, list):
-            _walk_postman_items(nested, paths, server_urls)
+            _walk_postman_items(nested, paths, server_urls, variables)
             continue
         request = entry.get("request")
         if not isinstance(request, dict):
             continue
-        _add_postman_request(entry, request, paths, server_urls)
+        _add_postman_request(entry, request, paths, server_urls, variables)
 
 
 def _add_postman_request(
@@ -130,6 +162,7 @@ def _add_postman_request(
     request: dict[str, Any],
     paths: dict[str, Any],
     server_urls: set[str],
+    variables: dict[str, str],
 ) -> None:
     method = str(request.get("method") or "GET").lower()
     if method not in _SUPPORTED_METHODS:
@@ -137,20 +170,29 @@ def _add_postman_request(
     if method in ("head", "options"):
         return
 
-    absolute_url = _resolve_postman_url(request.get("url"))
-    if not absolute_url:
+    request_url = _resolve_postman_url(request.get("url"))
+    if not request_url:
         return
+    request_url = _substitute_postman_variables(request_url, variables)
 
-    parsed = urlparse(absolute_url)
-    if not parsed.scheme or not parsed.netloc:
-        return
+    parsed = urlparse(request_url)
+    if parsed.scheme and parsed.netloc:
+        base = f"{parsed.scheme}://{parsed.netloc}"
+        server_urls.add(base.rstrip("/"))
+    else:
+        # The base URL variable lives in a Postman environment, which is not part of
+        # the export; keep the path so it resolves against the verified host.
+        leading = _LEADING_POSTMAN_VARIABLE.match(request_url)
+        if not leading:
+            return
+        remainder = request_url[leading.end():]
+        if remainder and remainder[0] not in "/?":
+            return
+        parsed = urlparse(remainder)
 
     path = _postman_path_to_openapi(parsed.path or "/")
     if not path.startswith("/"):
         path = f"/{path}"
-
-    base = f"{parsed.scheme}://{parsed.netloc}"
-    server_urls.add(base.rstrip("/"))
 
     path_item = paths.setdefault(path, {})
     if method in path_item:
@@ -172,7 +214,9 @@ def _add_postman_request(
                 continue
             value = param.get("value")
             if value is not None and not any(k == key for k, _ in query_params):
-                query_params.append((str(key), str(value)))
+                query_params.append(
+                    (str(key), _substitute_postman_variables(str(value), variables))
+                )
 
     parameters: list[dict[str, Any]] = []
     for key, value in query_params:
@@ -251,6 +295,9 @@ def _resolve_postman_url(url: Any) -> str | None:
         host_str = ".".join(str(part) for part in host if part)
     else:
         host_str = str(host)
+    if _LEADING_POSTMAN_VARIABLE.fullmatch(host_str) and not url.get("protocol"):
+        # ``{{baseUrl}}`` usually carries its own scheme, so do not prepend one.
+        protocol = ""
 
     if isinstance(path_part, list):
         path_str = "/" + "/".join(str(part) for part in path_part if part != "")
@@ -269,7 +316,7 @@ def _resolve_postman_url(url: Any) -> str | None:
         value = param.get("value", "")
         query_pairs.append((str(key), str(value) if value is not None else ""))
 
-    built = f"{protocol}://{host_str}{path_str}"
+    built = f"{protocol}://{host_str}{path_str}" if protocol else f"{host_str}{path_str}"
     if query_pairs:
         query = "&".join(f"{k}={v}" for k, v in query_pairs)
         built = f"{built}?{query}"

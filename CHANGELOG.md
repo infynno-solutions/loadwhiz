@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Contributing guide, Code of Conduct, security policy, and GitHub issue templates
 - CI workflow for web lint and build
 
+### Fixed
+
+- Postman collection import no longer drops requests whose URL starts with a variable such as `{{baseUrl}}`: collection variables are substituted, and a base URL defined only in a Postman environment resolves against the verified host
+
 ## [0.1.0] - 2026-05-25
 
 ### Added
